@@ -1,9 +1,9 @@
 # CS 457 Networked Tic-Tac-Toe
 
+## Demo & Network Explanation Video
+* [Watch Sprint 5 Demo & Network Architecture Walkthrough (Google Drive)](https://drive.google.com/file/d/1McpanLaNZPNez6LTRW2IIMElO-PYa3qL/view?usp=sharing)
 **Author:** Jacob Zier  
-**Course:** CS 457 — Computer Networks  
 **Target Server Domain:** `server.zier.edu`
-
 A fault-tolerant, two-player networked Tic-Tac-Toe game built in Python 3 using raw TCP stream sockets, newline-delimited JSON framing, an authoritative Finite State Machine (FSM), non-blocking server I/O multiplexing (`selectors`), and in-memory state preservation for mid-game disconnect recovery.
 
 ---
