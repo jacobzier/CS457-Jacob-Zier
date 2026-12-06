@@ -33,6 +33,8 @@ MSG_MOVE = "MOVE"
 MSG_STATE_UPDATE = "STATE_UPDATE"
 MSG_GAME_OVER = "GAME_OVER"
 MSG_DISCONNECT = "DISCONNECT"
+MSG_PLAYER_DISCONNECTED = "PLAYER_DISCONNECTED"
+MSG_PLAYER_RECONNECTED = "PLAYER_RECONNECTED"
 MSG_ERROR = "ERROR"
 
 
@@ -210,6 +212,7 @@ class GameClient:
         elif msg_type == MSG_GAME_START:
             your_id = payload.get("your_player_id")
             your_role = payload.get("your_role")
+            resumed = payload.get("resumed", False)
             if your_id:
                 self.my_player_id = your_id
             if your_role:
@@ -229,15 +232,34 @@ class GameClient:
                         break
 
             print("\n" + "=" * 50)
-            print(" " * 15 + "GAME START!")
+            if resumed:
+                print(" " * 8 + "GAME RESUMED (SESSION RE-ATTACHED)!")
+            else:
+                print(" " * 15 + "GAME START!")
             print("=" * 50)
             for pid, role in player_roles.items():
                 pname = player_names.get(pid, pid)
                 print(f"  * {pid} ({pname}): Role {role}")
-            print(f"\nStarting Player: {starting_player}")
+            if resumed:
+                print(f"\nResuming Turn: {starting_player}")
+            else:
+                print(f"\nStarting Player: {starting_player}")
             if self.my_role:
                 print(f"You are: {self.my_player_id} (Mark: '{self.my_role}')")
             print("=" * 50)
+
+        elif msg_type == MSG_PLAYER_DISCONNECTED:
+            message = payload.get(
+                "message",
+                "Opponent disconnected. Game state preserved in memory; waiting for reconnection..."
+            )
+            print(f"\n[CONNECTION NOTICE] {message}")
+            print(">>> Game paused. Waiting for opponent to reconnect... <<<")
+            self.my_turn_event.clear()
+
+        elif msg_type == MSG_PLAYER_RECONNECTED:
+            message = payload.get("message", "Opponent reconnected! Resuming game...")
+            print(f"\n[CONNECTION NOTICE] {message}")
 
         elif msg_type == MSG_STATE_UPDATE:
             seq = payload.get("seq", 0)
@@ -271,8 +293,12 @@ class GameClient:
             err_code = payload.get("error_code", "UNKNOWN")
             err_msg = payload.get("error_message", "An error occurred.")
             print(f"\n[SERVER REJECTION] {err_code}: {err_msg}")
-            # Re-enable input if it was rejected during our turn
-            self.my_turn_event.set()
+            # Keep input disabled while paused waiting for opponent reconnection
+            if err_code == "OPPONENT_DISCONNECTED":
+                self.my_turn_event.clear()
+            else:
+                # Re-enable input if it was rejected during our turn
+                self.my_turn_event.set()
 
         elif msg_type == MSG_GAME_OVER:
             result = payload.get("result", "Game Ended")
@@ -336,8 +362,11 @@ class GameClient:
                 try:
                     prompt = f"Enter move for '{self.my_role}' (row col [0-2], key [1-9], or 'quit'): "
                     user_cmd = input(prompt).strip()
-                except (EOFError, KeyboardInterrupt):
+                except EOFError:
                     user_cmd = "quit"
+                except KeyboardInterrupt:
+                    print("\n[INFO] Connection interrupted (Ctrl+C). Exiting without forfeiting (state preserved on server).")
+                    break
 
                 if not user_cmd:
                     continue
@@ -374,14 +403,7 @@ class GameClient:
                 self.send_framed_message(move_packet)
 
         except KeyboardInterrupt:
-            print("\n[INFO] Session interrupted by user (Ctrl+C). Exiting...")
-            if self.sock:
-                disconnect_packet = {
-                    "msg_type": MSG_DISCONNECT,
-                    "player_id": self.my_player_id,
-                    "timestamp": int(time.time())
-                }
-                self.send_framed_message(disconnect_packet)
+            print("\n[INFO] Connection interrupted (Ctrl+C). Exiting without forfeiting (state preserved on server).")
         finally:
             self._teardown()
 

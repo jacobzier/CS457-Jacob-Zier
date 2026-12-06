@@ -99,7 +99,6 @@ except socket.gaierror as e:
 
 ### Prompt 1: Strict Protocol Framing & Accumulator
 ```text
-You are an expert Python network engineer implementing the networking layer for CS 457.
 You MUST adhere strictly to the following constraints:
 1. Transport: Raw TCP stream sockets (socket.SOCK_STREAM).
 2. Serialization: JSON.

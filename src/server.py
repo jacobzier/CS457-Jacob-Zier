@@ -25,6 +25,7 @@ STATE_GAME_ACTIVE = "GameActive"
 STATE_PLAYER_X_TURN = "PlayerXTurn"
 STATE_PLAYER_O_TURN = "PlayerOTurn"
 STATE_INVALID_MOVE = "InvalidMove"
+STATE_PAUSED_RECONNECT = "PausedAwaitingReconnect"
 STATE_X_WINS = "XWins"
 STATE_O_WINS = "OWins"
 STATE_DRAW = "Draw"
@@ -37,27 +38,31 @@ MSG_MOVE = "MOVE"
 MSG_STATE_UPDATE = "STATE_UPDATE"
 MSG_GAME_OVER = "GAME_OVER"
 MSG_DISCONNECT = "DISCONNECT"
+MSG_PLAYER_DISCONNECTED = "PLAYER_DISCONNECTED"
+MSG_PLAYER_RECONNECTED = "PLAYER_RECONNECTED"
 MSG_ERROR = "ERROR"
 
 ERR_OUT_OF_TURN = "OUT_OF_TURN"
 ERR_INVALID_CELL = "INVALID_CELL"
 ERR_MALFORMED = "MALFORMED_PACKET"
 ERR_GAME_NOT_ACTIVE = "GAME_NOT_ACTIVE"
+ERR_OPPONENT_DISCONNECTED = "OPPONENT_DISCONNECTED"
 
 
 # ============================================================================
 # Client Session Container
 # ============================================================================
 class ClientSession:
-    """Encapsulates a connected client socket and protocol buffer."""
+    """Encapsulates a connected (or temporarily disconnected) client session."""
 
-    def __init__(self, sock: socket.socket, addr: Tuple[str, int], player_id: str):
+    def __init__(self, sock: Optional[socket.socket], addr: Tuple[str, int], player_id: str):
         self.sock = sock
         self.addr = addr
-        self.player_id = player_id          # e.g., "Player_1", "Player_2"
+        self.player_id = player_id          # e.g., "Player_1", "Player_2", or "PENDING"
         self.player_name = player_id        # Display name from CONNECT
         self.role: Optional[str] = None     # "X" or "O"
         self.recv_buffer = ""               # Accumulator for newline-delimited framing
+        self.connected = sock is not None   # Tracks live socket attachment
 
 
 # ============================================================================
@@ -85,6 +90,9 @@ class TicTacToeEngine:
             self.scores: Dict[str, int] = {"Player_1": 0, "Player_2": 0}
             self.seq = 0                    # Monotonic state update sequence counter
             self.player_roles: Dict[str, str] = {}  # {player_id: "X"/"O"}
+            self.paused = False
+            self.saved_turn_state: Optional[str] = None
+            self.disconnected_players: set = set()
 
     def initialize_game(self, player1_id: str, player2_id: str) -> Dict[str, Any]:
         """Transitions FSM from WaitingForPlayers to GameActive -> PlayerXTurn."""
@@ -155,7 +163,14 @@ class TicTacToeEngine:
             - "ERROR": invalid move or out of turn
         """
         with self.state_lock:
-            # 1. Validate game is currently active
+            # 1. Check if game is paused awaiting player reconnection
+            if self.state == STATE_PAUSED_RECONNECT or self.paused:
+                return False, "ERROR", {
+                    "error_code": ERR_OPPONENT_DISCONNECTED,
+                    "error_message": "Game is paused while waiting for disconnected opponent to reconnect."
+                }
+
+            # 2. Validate game is currently active
             if self.state not in (STATE_PLAYER_X_TURN, STATE_PLAYER_O_TURN):
                 return False, "ERROR", {
                     "error_code": ERR_GAME_NOT_ACTIVE,
@@ -267,13 +282,80 @@ class TicTacToeEngine:
             }
             return True, "STATE_UPDATE", snapshot
 
+    def pause_for_disconnect(self, disconnected_player_id: str) -> Optional[Dict[str, Any]]:
+        """Preserves active game state in memory when a client drops unexpectedly.
+
+        Transitions FSM to PausedAwaitingReconnect so the player can re-attach
+        without losing board, turn, scores, or sequence counter.
+        """
+        with self.state_lock:
+            if self.state in (STATE_PLAYER_X_TURN, STATE_PLAYER_O_TURN, STATE_GAME_ACTIVE):
+                self.saved_turn_state = self.state
+                self.state = STATE_PAUSED_RECONNECT
+                self.paused = True
+                self.disconnected_players.add(disconnected_player_id)
+                logger.info(
+                    "FSM: %s -> %s | State preserved in memory for %s "
+                    "(board=%s, active_turn=%s, scores=%s, seq=%d)",
+                    self.saved_turn_state, self.state, disconnected_player_id,
+                    self.board, self.current_turn, self.scores, self.seq
+                )
+                return {
+                    "disconnected_player": disconnected_player_id,
+                    "board": copy.deepcopy(self.board),
+                    "active_player": self.current_turn,
+                    "active_role": self.current_role,
+                    "scores": copy.deepcopy(self.scores),
+                    "seq": self.seq,
+                    "paused_state": self.saved_turn_state
+                }
+            elif self.state == STATE_PAUSED_RECONNECT:
+                self.disconnected_players.add(disconnected_player_id)
+                logger.info("FSM: Additional player %s disconnected while paused.", disconnected_player_id)
+                return None
+            return None
+
+    def resume_after_reconnect(self, reconnected_player_id: str) -> Dict[str, Any]:
+        """Restores FSM turn state when a disconnected client re-attaches."""
+        with self.state_lock:
+            self.disconnected_players.discard(reconnected_player_id)
+            if not self.disconnected_players and self.state == STATE_PAUSED_RECONNECT:
+                restored_state = self.saved_turn_state or (
+                    STATE_PLAYER_X_TURN if self.current_role == "X" else STATE_PLAYER_O_TURN
+                )
+                self.state = restored_state
+                self.paused = False
+                self.saved_turn_state = None
+            self.seq += 1
+            snapshot = {
+                "state": self.state,
+                "reconnected_player": reconnected_player_id,
+                "board": copy.deepcopy(self.board),
+                "active_player": self.current_turn,
+                "active_role": self.current_role,
+                "scores": copy.deepcopy(self.scores),
+                "seq": self.seq,
+                "player_roles": copy.deepcopy(self.player_roles)
+            }
+            logger.info(
+                "FSM: PausedAwaitingReconnect -> %s | Resumed session for %s "
+                "(active_turn=%s, seq=%d)",
+                self.state, reconnected_player_id, self.current_turn, self.seq
+            )
+            return snapshot
+
     def handle_disconnect_forfeit(self, disconnected_player_id: str) -> Optional[Dict[str, Any]]:
-        """Handles unexpected disconnect during game play.
+        """Handles intentional application-level DISCONNECT during game play.
 
         Awards forfeit victory to the remaining player and transitions to Terminated.
         """
         with self.state_lock:
-            if self.state in (STATE_PLAYER_X_TURN, STATE_PLAYER_O_TURN, STATE_GAME_ACTIVE):
+            if self.state in (
+                STATE_PLAYER_X_TURN,
+                STATE_PLAYER_O_TURN,
+                STATE_GAME_ACTIVE,
+                STATE_PAUSED_RECONNECT,
+            ):
                 remaining_player = None
                 for pid in self.player_roles:
                     if pid != disconnected_player_id:
@@ -284,6 +366,9 @@ class TicTacToeEngine:
                     self.scores[remaining_player] = self.scores.get(remaining_player, 0) + 1
                     symbol = self.player_roles.get(remaining_player, "X")
                     self.state = STATE_X_WINS if symbol == "X" else STATE_O_WINS
+                    self.paused = False
+                    self.saved_turn_state = None
+                    self.disconnected_players.clear()
                     logger.info("FSM: Disconnect forfeit by %s -> %s wins",
                                 disconnected_player_id, remaining_player)
 
@@ -294,12 +379,15 @@ class TicTacToeEngine:
                         "final_board": copy.deepcopy(self.board),
                         "scores": copy.deepcopy(self.scores),
                         "seq": self.seq + 1,
-                        "reason": f"Opponent {disconnected_player_id} disconnected."
+                        "reason": f"Opponent {disconnected_player_id} forfeited."
                     }
                     self.state = STATE_TERMINATED
                     return snapshot
 
             self.state = STATE_TERMINATED
+            self.paused = False
+            self.saved_turn_state = None
+            self.disconnected_players.clear()
             return None
 
 
@@ -352,7 +440,8 @@ class GameServer:
         client_sock, addr = server_sock.accept()
         client_sock.setblocking(False)
 
-        if len(self.clients_in_order) >= 2:
+        disconnected_slots = [s for s in self.clients_in_order if not s.connected]
+        if len(self.clients_in_order) >= 2 and not disconnected_slots:
             logger.warning("Room full. Rejecting connection from %s", addr)
             err_msg = {
                 "msg_type": MSG_ERROR,
@@ -367,13 +456,11 @@ class GameServer:
             client_sock.close()
             return
 
-        assigned_id = f"Player_{len(self.clients_in_order) + 1}"
-        session = ClientSession(client_sock, addr, assigned_id)
+        # Defer final slot assignment / re-attachment until CONNECT arrives
+        session = ClientSession(client_sock, addr, "PENDING")
         self.sessions[client_sock] = session
-        self.clients_in_order.append(session)
-
         self.selector.register(client_sock, selectors.EVENT_READ, data=session)
-        logger.info("Accepted connection from %s, assigned: %s", addr, assigned_id)
+        logger.info("Accepted TCP connection from %s (awaiting CONNECT handshake)", addr)
 
     def _service_connection(self, key: selectors.SelectorKey, mask: int) -> None:
         """Reads incoming wire stream, accumulates chunks, and splits on newlines."""
@@ -382,28 +469,43 @@ class GameServer:
 
         try:
             chunk = client_sock.recv(1024)
-        except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError, OSError) as e:
-            logger.warning("Abrupt socket drop on %s (%s): %s", session.player_id, session.addr, e)
-            self._handle_client_disconnect(session)
+        except ConnectionResetError as e:
+            logger.warning(
+                "Caught ConnectionResetError on %s (%s): %s",
+                session.player_id, session.addr, e
+            )
+            self._handle_client_disconnect(session, is_graceful=False)
+            return
+        except (BrokenPipeError, ConnectionAbortedError, OSError) as e:
+            logger.warning(
+                "Caught %s on %s (%s): %s",
+                type(e).__name__, session.player_id, session.addr, e
+            )
+            self._handle_client_disconnect(session, is_graceful=False)
             return
 
-        # Critical POSIX rule: 0 bytes indicates clean EOF from remote FIN handshake
+        # Critical POSIX rule: 0 bytes indicates EOF from remote socket closure
         if not chunk:
-            logger.info("Received 0-byte EOF from %s (%s). Remote closed connection.",
-                        session.player_id, session.addr)
-            self._handle_client_disconnect(session)
+            logger.info(
+                "Received 0-byte EOF from %s (%s). Remote closed connection.",
+                session.player_id, session.addr
+            )
+            self._handle_client_disconnect(session, is_graceful=False)
             return
 
         # Append decoded chunk to accumulator
         session.recv_buffer += chunk.decode("utf-8", errors="replace")
 
         # Split on newline framing
-        while "\n" in session.recv_buffer:
-            line, session.recv_buffer = session.recv_buffer.split("\n", 1)
+        while True:
+            active_session = self.sessions.get(client_sock)
+            if active_session is None or "\n" not in active_session.recv_buffer:
+                break
+            line, active_session.recv_buffer = active_session.recv_buffer.split("\n", 1)
             line = line.strip()
             if not line:
                 continue
-            self._process_framed_message(session, line)
+            self._process_framed_message(active_session, line)
 
     def _process_framed_message(self, session: ClientSession, raw_line: str) -> None:
         """Parses a complete JSON frame and executes state transitions."""
@@ -446,9 +548,125 @@ class GameServer:
             self._send_raw(session.sock, err_resp)
 
     def _handle_connect(self, session: ClientSession, msg: Dict[str, Any]) -> None:
-        """Processes player CONNECT and initiates lobby wait or game start."""
-        player_name = msg.get("player_id", session.player_id)
-        session.player_name = player_name
+        """Processes player CONNECT: handles initial lobby/start or socket re-attachment."""
+        player_name = msg.get("player_id", "Player")
+
+        # Ignore duplicate CONNECT on an already active slot
+        if session in self.clients_in_order:
+            return
+
+        # Check if there is a disconnected player slot with preserved game state
+        disconnected_slots = [s for s in self.clients_in_order if not s.connected]
+        if disconnected_slots:
+            # Prefer exact match on player_name/player_id; otherwise attach first open slot
+            target_slot = None
+            for slot in disconnected_slots:
+                if player_name == slot.player_name or player_name == slot.player_id:
+                    target_slot = slot
+                    break
+            if target_slot is None:
+                target_slot = disconnected_slots[0]
+
+            client_sock = session.sock
+            target_slot.sock = client_sock
+            target_slot.addr = session.addr
+            target_slot.connected = True
+            target_slot.recv_buffer = session.recv_buffer
+            session.recv_buffer = ""
+            if player_name and player_name != "Player" and target_slot.player_name == "Player":
+                target_slot.player_name = player_name
+
+            self.sessions[client_sock] = target_slot
+            self.selector.modify(client_sock, selectors.EVENT_READ, data=target_slot)
+
+            logger.info(
+                "Re-attached socket %s to preserved session %s (Role: %s, Name: %s).",
+                target_slot.addr, target_slot.player_id, target_slot.role, target_slot.player_name
+            )
+
+            # Restore FSM state and capture synchronized snapshot
+            snapshot = self.engine.resume_after_reconnect(target_slot.player_id)
+
+            p1 = self.clients_in_order[0]
+            p2 = self.clients_in_order[1]
+
+            # 1. Send GAME_START (resumed=True) to the reconnecting client
+            resume_start_msg = {
+                "msg_type": MSG_GAME_START,
+                "player_id": "SERVER",
+                "payload": {
+                    "resumed": True,
+                    "your_player_id": target_slot.player_id,
+                    "your_role": target_slot.role,
+                    "player_roles": {
+                        p1.player_id: p1.role or "X",
+                        p2.player_id: p2.role or "O"
+                    },
+                    "player_names": {
+                        p1.player_id: p1.player_name,
+                        p2.player_id: p2.player_name
+                    },
+                    "starting_player": snapshot["active_player"]
+                },
+                "timestamp": int(time.time())
+            }
+            self._send_raw(target_slot.sock, resume_start_msg)
+
+            # 2. Notify the waiting opponent that player reconnected
+            reconnected_notice = {
+                "msg_type": MSG_PLAYER_RECONNECTED,
+                "player_id": "SERVER",
+                "payload": {
+                    "reconnected_player": target_slot.player_id,
+                    "reconnected_role": target_slot.role,
+                    "message": (
+                        f"{target_slot.player_id} ({target_slot.player_name}) "
+                        f"reconnected! Socket re-attached; resuming game."
+                    )
+                },
+                "timestamp": int(time.time())
+            }
+            self._broadcast(reconnected_notice, exclude_sock=target_slot.sock)
+
+            # 3. Broadcast synchronized STATE_UPDATE to all connected clients
+            state_msg = {
+                "msg_type": MSG_STATE_UPDATE,
+                "player_id": "SERVER",
+                "payload": {
+                    "resumed": True,
+                    "board": snapshot["board"],
+                    "active_player": snapshot["active_player"],
+                    "active_role": snapshot["active_role"],
+                    "scores": snapshot["scores"],
+                    "seq": snapshot["seq"]
+                },
+                "timestamp": int(time.time())
+            }
+            self._broadcast(state_msg)
+            return
+
+        # Normal new-player join path
+        if len(self.clients_in_order) >= 2:
+            logger.warning("Room full on CONNECT. Rejecting %s", session.addr)
+            err_msg = {
+                "msg_type": MSG_ERROR,
+                "player_id": "SERVER",
+                "payload": {
+                    "error_code": "ROOM_FULL",
+                    "error_message": "Game room already has 2 players."
+                },
+                "timestamp": int(time.time())
+            }
+            self._send_raw(session.sock, err_msg)
+            self._close_socket_only(session)
+            return
+
+        assigned_id = f"Player_{len(self.clients_in_order) + 1}"
+        session.player_id = assigned_id
+        session.player_name = player_name if player_name else assigned_id
+        session.connected = True
+        self.clients_in_order.append(session)
+        logger.info("Assigned %s (%s) to %s", session.player_id, session.player_name, session.addr)
 
         if len(self.clients_in_order) == 1:
             # First player waiting in lobby
@@ -574,20 +792,15 @@ class GameServer:
             }
             self._broadcast(over_msg)
 
-    def _handle_disconnect_message(self, session: ClientSession) -> None:
-        """Handles graceful application-level DISCONNECT message from a client."""
-        logger.info("Client %s sent clean DISCONNECT.", session.player_id)
-        self._handle_client_disconnect(session)
-
-    def _handle_client_disconnect(self, session: ClientSession) -> None:
-        """Performs teardown on disconnected client and notifies opponent."""
+    def _close_socket_only(self, session: ClientSession) -> None:
+        """Unregisters and closes the underlying TCP socket without altering game state."""
         client_sock = session.sock
+        if client_sock is None:
+            session.connected = False
+            return
 
-        # Unregister from selector and close socket
         if client_sock in self.sessions:
             del self.sessions[client_sock]
-        if session in self.clients_in_order:
-            self.clients_in_order.remove(session)
 
         try:
             self.selector.unregister(client_sock)
@@ -599,47 +812,118 @@ class GameServer:
         except OSError:
             pass
 
-        logger.info("Socket closed for %s.", session.player_id)
+        session.sock = None
+        session.connected = False
+        session.recv_buffer = ""
 
-        # Notify remaining player of forfeit win if game was in progress
-        snapshot = self.engine.handle_disconnect_forfeit(session.player_id)
-        if snapshot:
-            over_msg = {
-                "msg_type": MSG_GAME_OVER,
+    def _handle_disconnect_message(self, session: ClientSession) -> None:
+        """Handles graceful application-level DISCONNECT message from a client."""
+        logger.info("Client %s sent clean DISCONNECT.", session.player_id)
+        self._handle_client_disconnect(session, is_graceful=True)
+
+    def _handle_client_disconnect(self, session: ClientSession, is_graceful: bool = False) -> None:
+        """Performs socket teardown; preserves state on abrupt drop or forfeits on quit."""
+        if not session.connected and session.sock is None:
+            return
+
+        self._close_socket_only(session)
+        logger.info("Socket closed for %s (graceful=%s).", session.player_id, is_graceful)
+
+        # Client never completed CONNECT handshake
+        if session.player_id == "PENDING":
+            return
+
+        if is_graceful:
+            if session in self.clients_in_order:
+                self.clients_in_order.remove(session)
+
+            # Intentional DISCONNECT awards forfeit win to opponent
+            snapshot = self.engine.handle_disconnect_forfeit(session.player_id)
+            if snapshot:
+                over_msg = {
+                    "msg_type": MSG_GAME_OVER,
+                    "player_id": "SERVER",
+                    "payload": {
+                        "result": snapshot["result"],
+                        "final_board": snapshot["final_board"],
+                        "winner": snapshot["winner"],
+                        "winner_symbol": snapshot["winner_symbol"],
+                        "scores": snapshot["scores"],
+                        "seq": snapshot["seq"],
+                        "reason": snapshot.get("reason", "Opponent forfeited.")
+                    },
+                    "timestamp": int(time.time())
+                }
+                self._broadcast(over_msg)
+
+            if not any(s.connected for s in self.clients_in_order):
+                self.clients_in_order.clear()
+                logger.info("All clients disconnected. Resetting game room to WaitingForPlayers.")
+                self.engine.reset_game()
+            return
+
+        # Unexpected disconnect (ConnectionResetError / BrokenPipeError / abrupt EOF):
+        # Preserve game state in memory if an active game has another connected player.
+        other_connected = any(s.connected for s in self.clients_in_order if s is not session)
+        preserved = self.engine.pause_for_disconnect(session.player_id) if other_connected else None
+
+        if preserved:
+            notify_msg = {
+                "msg_type": MSG_PLAYER_DISCONNECTED,
                 "player_id": "SERVER",
                 "payload": {
-                    "result": snapshot["result"],
-                    "final_board": snapshot["final_board"],
-                    "winner": snapshot["winner"],
-                    "winner_symbol": snapshot["winner_symbol"],
-                    "scores": snapshot["scores"],
-                    "seq": snapshot["seq"],
-                    "reason": snapshot.get("reason", "Opponent disconnected")
+                    "disconnected_player": session.player_id,
+                    "disconnected_role": session.role,
+                    "message": (
+                        f"{session.player_id} ({session.player_name}) disconnected unexpectedly. "
+                        f"Game state preserved in memory; waiting for reconnection..."
+                    ),
+                    "board": preserved["board"],
+                    "active_player": preserved["active_player"],
+                    "scores": preserved["scores"],
+                    "seq": preserved["seq"]
                 },
                 "timestamp": int(time.time())
             }
-            self._broadcast(over_msg)
+            self._broadcast(notify_msg)
+            logger.info(
+                "Notified remaining client of %s disconnect. Game state preserved in memory.",
+                session.player_id
+            )
+        else:
+            # Game was still in lobby, already terminated, or all players left
+            if session in self.clients_in_order:
+                self.clients_in_order.remove(session)
+            if not any(s.connected for s in self.clients_in_order):
+                self.clients_in_order.clear()
+                logger.info("No connected clients remain. Resetting game room to WaitingForPlayers.")
+                self.engine.reset_game()
 
-        # Reset engine if no players remain
-        if not self.clients_in_order:
-            logger.info("All clients disconnected. Resetting game room to WaitingForPlayers.")
-            self.engine.reset_game()
-
-    def _send_raw(self, sock: socket.socket, msg_dict: Dict[str, Any]) -> bool:
+    def _send_raw(self, sock: Optional[socket.socket], msg_dict: Dict[str, Any]) -> bool:
         """Serializes message to JSON and transmits newline-delimited frame."""
+        if sock is None:
+            return False
         try:
             data = (json.dumps(msg_dict) + "\n").encode("utf-8")
             sock.sendall(data)
             return True
-        except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError, OSError) as e:
-            logger.warning("Error transmitting frame to socket: %s", e)
+        except ConnectionResetError as e:
+            logger.warning("Caught ConnectionResetError during send: %s", e)
+            return False
+        except (BrokenPipeError, ConnectionAbortedError, OSError) as e:
+            logger.warning("Error transmitting frame to socket (%s): %s", type(e).__name__, e)
             return False
 
     def _broadcast(self, msg_dict: Dict[str, Any], exclude_sock: Optional[socket.socket] = None) -> None:
         """Broadcasts a framed message to all currently connected clients."""
+        failed_sessions: List[ClientSession] = []
         for session in list(self.clients_in_order):
-            if session.sock != exclude_sock:
-                self._send_raw(session.sock, msg_dict)
+            if session.connected and session.sock is not None and session.sock != exclude_sock:
+                if not self._send_raw(session.sock, msg_dict):
+                    failed_sessions.append(session)
+        for failed in failed_sessions:
+            if failed.connected:
+                self._handle_client_disconnect(failed, is_graceful=False)
 
     def _cleanup_all(self) -> None:
         """Closes all open sockets and selectors during shutdown."""
